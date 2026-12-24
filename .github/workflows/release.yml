@@ -1,0 +1,139 @@
+name: Build and release
+
+# Pushing a version tag (v0.1.0) builds both apps and publishes a GitHub Release.
+# Running it by hand from the Actions tab only builds them, for testing.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      name: ${{ steps.version.outputs.name }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Read the version and compare it with the tag
+        id: version
+        run: |
+          version=$(jq -r .expo.version app.json)
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match app version $version"
+            exit 1
+          fi
+          echo "name=$version" >> "$GITHUB_OUTPUT"
+
+  android:
+    needs: [checks, version]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      APK: Masroofy-${{ needs.version.outputs.name }}.apk
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 17
+      - run: npm ci
+      - name: Generate the Android project
+        run: npx expo prebuild --platform android --no-install
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Build the APK
+        working-directory: android
+        run: ./gradlew assembleRelease -PreactNativeArchitectures=arm64-v8a,armeabi-v7a
+      - run: cp android/app/build/outputs/apk/release/app-release.apk "$APK"
+      - name: Sign with the Masroofy key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          apksigner=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          if [[ -n "$KEYSTORE_BASE64" ]]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/masroofy.jks"
+            "$apksigner" sign --ks "$RUNNER_TEMP/masroofy.jks" --ks-pass env:KEYSTORE_PASSWORD "$APK"
+          elif [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            echo "::error::Releases need the Android signing key. See docs/releasing.md"
+            exit 1
+          else
+            echo "::warning::No signing key set, so this APK uses the public test key. Do not keep real data in it."
+          fi
+          "$apksigner" verify --print-certs "$APK"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android
+          path: ${{ env.APK }}
+          if-no-files-found: error
+
+  ios:
+    needs: [checks, version]
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      IPA: Masroofy-${{ needs.version.outputs.name }}.ipa
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - name: Generate the iOS project
+        run: npx expo prebuild --platform ios --no-install
+      - name: Install native packages
+        working-directory: ios
+        run: pod install
+      # Unsigned on purpose: AltStore signs it with your own Apple ID during installation.
+      - name: Build the app without signing
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -workspace ios/Masroofy.xcworkspace \
+            -scheme Masroofy \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath ios/build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            | tee "$RUNNER_TEMP/xcodebuild.log" | grep -E 'error:|warning: The|BUILD' || {
+              tail -100 "$RUNNER_TEMP/xcodebuild.log"; exit 1; }
+      - name: Package the IPA
+        run: |
+          app=ios/build/Build/Products/Release-iphoneos/Masroofy.app
+          test -f "$app/main.jsbundle"
+          mkdir Payload
+          cp -R "$app" Payload/
+          zip -qry "$IPA" Payload
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ios
+          path: ${{ env.IPA }}
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [version, android, ios]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: apps
+          merge-multiple: true
+      - name: Publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" apps/* \
+            --repo "$GITHUB_REPOSITORY" --title "Masroofy ${{ needs.version.outputs.name }}" --generate-notes
